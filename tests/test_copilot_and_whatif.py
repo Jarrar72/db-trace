@@ -81,7 +81,7 @@ def test_api_copilot_and_whatif_endpoints():
         "toggles": {
             "port_5432_open": False,
             "iam_admin_access": True,
-            "db_role_inheritance": True,
+            "db_role_inheritance": False,
             "rds_public": False,
             "imdsv2_required": True,
         }
@@ -96,3 +96,89 @@ def test_api_copilot_and_whatif_endpoints():
     d_rep = r_rep.json()
     assert d_rep["risk_level"] == "CRITICAL"
     assert len(d_rep["compliance_findings"]) > 0
+
+
+def test_azure_and_gcp_collector_edge_cases(monkeypatch):
+    from dbtrace.collectors.azure_pg import _parse_azure_port_ranges, collect_azure_environment
+    from dbtrace.collectors.gcp_pg import collect_gcp_environment
+
+    # Ensure complex Azure NSG port strings never crash parser
+    assert _parse_azure_port_ranges({"destinationPortRange": ""}) == [(0, 65535)]
+    assert _parse_azure_port_ranges({"destinationPortRanges": ["5432", "8000-8080", "invalid"]}) == [
+        (5432, 5432),
+        (8000, 8080),
+    ]
+
+    def fake_arm_get(url: str, token: str):
+        if "networkSecurityGroups" in url:
+            return {
+                "value": [
+                    {
+                        "id": "/subs/1/nsgs/pg-nsg",
+                        "name": "pg-nsg",
+                        "properties": {
+                            "securityRules": [
+                                {
+                                    "properties": {
+                                        "direction": "Inbound",
+                                        "access": "Allow",
+                                        "destinationPortRanges": ["5432"],
+                                        "sourceAddressPrefix": "*",
+                                        "protocol": "Tcp",
+                                    }
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        if "flexibleServers" in url:
+            return {
+                "value": [
+                    {
+                        "id": "/subs/1/pg/prod-flex",
+                        "name": "prod-flex",
+                        "properties": {"network": {"publicNetworkAccess": "Enabled"}, "authConfig": {}},
+                    }
+                ]
+            }
+        return {"value": []}
+
+    monkeypatch.setattr("dbtrace.collectors.azure_pg._arm_get", fake_arm_get)
+    az_env, az_meta = collect_azure_environment("11111111-2222-3333-4444-555555555555", access_token="fake")
+    assert az_meta["provider"] == "azure"
+    assert any(p.is_external_entry for p in az_env.principals)
+    assert len(enumerate_and_label_paths(az_env)) >= 1
+
+    def fake_gcp_req(url: str, token: str, method: str = "GET", body=None):
+        if "firewalls" in url:
+            return {
+                "items": [
+                    {
+                        "id": "fw1",
+                        "name": "allow-pg",
+                        "direction": "INGRESS",
+                        "disabled": False,
+                        "sourceRanges": ["0.0.0.0/0"],
+                        "allowed": [{"IPProtocol": "tcp", "ports": ["5432"]}],
+                    }
+                ]
+            }
+        if "sqladmin" in url:
+            return {
+                "items": [
+                    {
+                        "name": "prod-sql",
+                        "settings": {"ipConfiguration": {"ipv4Enabled": True, "authorizedNetworks": [{"value": "0.0.0.0/0"}]}},
+                    }
+                ]
+            }
+        if "getIamPolicy" in url:
+            return {"bindings": [{"role": "roles/owner", "members": ["serviceAccount:app@proj.iam.gserviceaccount.com"]}]}
+        return {"items": {}}
+
+    monkeypatch.setattr("dbtrace.collectors.gcp_pg._gcp_req", fake_gcp_req)
+    gcp_env, gcp_meta = collect_gcp_environment("my-test-project", access_token="fake")
+    assert gcp_meta["provider"] == "gcp"
+    assert any(p.is_external_entry for p in gcp_env.principals)
+    assert len(enumerate_and_label_paths(gcp_env)) >= 1

@@ -138,15 +138,24 @@ def _load_env(env_id: str) -> CloudEnvironment:
     return CloudEnvironment.model_validate_json(path.read_text(encoding="utf-8"))
 
 
+_BUNDLE_CACHE: dict[str, object] = {}
+
+
 def _load_bundle(sample_env: CloudEnvironment) -> dict | None:
     bundle_path = _data_dir() / "artifacts" / "model_bundle.pkl"
     gnn_path = _data_dir() / "artifacts" / "gnn_weights.pt"
     if not bundle_path.exists() or not gnn_path.exists():
         return None
+    cache_key = f"{bundle_path.stat().st_mtime_ns}:{gnn_path.stat().st_mtime_ns}"
+    if _BUNDLE_CACHE.get("key") == cache_key and "bundle" in _BUNDLE_CACHE:
+        return _BUNDLE_CACHE["bundle"]  # type: ignore[return-value]
     with open(bundle_path, "rb") as f:
         bundle = pickle.load(f)
     sample_data, _ = build_hetero_data(sample_env)
     bundle["gnn"] = HeteroPathEncoder.load_weights(str(gnn_path), sample_data)
+    _BUNDLE_CACHE.clear()
+    _BUNDLE_CACHE["key"] = cache_key
+    _BUNDLE_CACHE["bundle"] = bundle
     return bundle
 
 
@@ -615,6 +624,7 @@ def api_generate_dataset(req: GenerateRequest) -> dict:
 def api_train_model() -> dict:
     """Train all baselines + PyG GNN + XGBoost + SHAP and persist model artifacts."""
     report = train_and_evaluate(data_dir=_data_dir())
+    _BUNDLE_CACHE.clear()
     return {"status": "trained", "evaluation": report}
 
 

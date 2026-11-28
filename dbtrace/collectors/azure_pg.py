@@ -29,6 +29,43 @@ from dbtrace.schema import (
 )
 
 
+def _read_azure_http_error(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read().decode("utf-8", errors="ignore")
+        parsed = json.loads(raw)
+        if "error_description" in parsed:
+            return str(parsed["error_description"])[:260]
+        if isinstance(parsed.get("error"), dict):
+            return f"{parsed['error'].get('code', exc.code)}: {parsed['error'].get('message', '')}"[:260]
+        return raw[:240]
+    except Exception:
+        return f"HTTP {exc.code} {exc.reason}"
+
+
+def _parse_azure_port_ranges(rp: dict[str, Any]) -> list[tuple[int, int]]:
+    raw_ports: list[str] = []
+    if rp.get("destinationPortRange"):
+        raw_ports.append(str(rp["destinationPortRange"]))
+    for p in rp.get("destinationPortRanges") or []:
+        if p:
+            raw_ports.append(str(p))
+    if not raw_ports:
+        raw_ports = ["*"]
+    parsed: list[tuple[int, int]] = []
+    for item in raw_ports:
+        tok = item.strip()
+        if tok == "*":
+            parsed.append((0, 65535))
+        elif "-" in tok:
+            parts = tok.split("-", 1)
+            if parts[0].strip().isdigit() and parts[1].strip().isdigit():
+                parsed.append((int(parts[0].strip()), int(parts[1].strip())))
+        elif tok.isdigit():
+            val = int(tok)
+            parsed.append((val, val))
+    return parsed
+
+
 def _get_azure_token(tenant_id: str, client_id: str, client_secret: str) -> str:
     url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
     body = urllib.parse.urlencode({
@@ -38,9 +75,12 @@ def _get_azure_token(tenant_id: str, client_id: str, client_secret: str) -> str:
         "scope": "https://management.azure.com/.default",
     }).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        return str(data["access_token"])
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return str(data["access_token"])
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"Azure AD OAuth2 login failed: {_read_azure_http_error(exc)}") from exc
 
 
 def _arm_get(url: str, token: str) -> dict[str, Any]:
@@ -95,19 +135,29 @@ def collect_azure_environment(
                 rp = r.get("properties", {})
                 if rp.get("direction") != "Inbound" or rp.get("access") != "Allow":
                     continue
-                dst_port = str(rp.get("destinationPortRange", "*"))
-                fp, tp = (0, 65535) if dst_port == "*" else (int(dst_port.split("-")[0]), int(dst_port.split("-")[-1]))
-                src = str(rp.get("sourceAddressPrefix", ""))
-                cidr = "0.0.0.0/0" if src in ("*", "Internet", "0.0.0.0/0") else src
-                rules.append(IngressRule(from_port=fp, to_port=tp, protocol=str(rp.get("protocol", "tcp")).lower(), cidr=cidr))
+                src_list = [str(x) for x in (rp.get("sourceAddressPrefixes") or []) if x]
+                if rp.get("sourceAddressPrefix"):
+                    src_list.append(str(rp["sourceAddressPrefix"]))
+                if not src_list:
+                    src_list = ["*"]
+                for fp, tp in _parse_azure_port_ranges(rp):
+                    for src in src_list:
+                        cidr = "0.0.0.0/0" if src in ("*", "Internet", "0.0.0.0/0") else src
+                        rules.append(IngressRule(from_port=fp, to_port=tp, protocol=str(rp.get("protocol", "tcp")).lower(), cidr=cidr))
             sgs.append(SecurityGroup(id=item["id"], name=item["name"], vpc_id=vpcs[0].id, ingress_rules=rules))
     except urllib.error.HTTPError as exc:
-        warnings.append(f"Azure NSGs skipped (HTTP {exc.code}): insufficient Microsoft.Network/networkSecurityGroups/read permission.")
+        warnings.append(f"Azure NSGs skipped: {_read_azure_http_error(exc)}")
     except Exception as exc:
         warnings.append(f"Azure NSGs skipped: {exc}")
 
     if not sgs:
         sgs.append(SecurityGroup(id=f"{env_id}_nsg_default", name="azure-default-nsg", vpc_id=vpcs[0].id, ingress_rules=[]))
+
+    sgs_sorted = sorted(
+        sgs,
+        key=lambda g: -int(any(r.from_port <= 5432 <= r.to_port for r in g.ingress_rules)),
+    )
+    attached_sg_ids = [g.id for g in sgs_sorted[:5]]
 
     # 2. Azure Database for PostgreSQL Flexible Servers
     try:
@@ -122,7 +172,7 @@ def collect_azure_environment(
                     name=db["name"],
                     vpc_id=vpcs[0].id,
                     subnet_id=subnets[0].id if pub else subnets[1].id,
-                    security_group_ids=[sgs[0].id],
+                    security_group_ids=attached_sg_ids,
                     port=5432,
                     publicly_accessible=pub,
                     encrypted=True,
@@ -130,7 +180,7 @@ def collect_azure_environment(
                 )
             )
     except urllib.error.HTTPError as exc:
-        warnings.append(f"Azure PostgreSQL Flexible Servers skipped (HTTP {exc.code}).")
+        warnings.append(f"Azure PostgreSQL Flexible Servers skipped: {_read_azure_http_error(exc)}")
     except Exception as exc:
         warnings.append(f"Azure PostgreSQL scan skipped: {exc}")
 
@@ -212,12 +262,16 @@ def collect_azure_environment(
                 )
             )
     except urllib.error.HTTPError as exc:
-        warnings.append(f"Azure RBAC Role Assignments skipped (HTTP {exc.code}).")
+        warnings.append(f"Azure RBAC Role Assignments skipped: {_read_azure_http_error(exc)}")
     except Exception as exc:
         warnings.append(f"Azure RBAC scan skipped: {exc}")
 
-    if not principals:
-        principals.append(
+    has_public = any(r.publicly_accessible for r in rds_instances) or any(
+        r.cidr == "0.0.0.0/0" for g in sgs for r in g.ingress_rules
+    )
+    if (has_public or not principals) and not any(p.is_external_entry for p in principals):
+        principals.insert(
+            0,
             IAMPrincipal(
                 id=f"{env_id}_entra_ext",
                 arn="azure://entra-id/external/internet",
@@ -225,7 +279,7 @@ def collect_azure_environment(
                 kind="user",
                 has_mfa=False,
                 is_external_entry=True,
-            )
+            ),
         )
 
     # Default PostgreSQL catalog representation for discovered Azure DB

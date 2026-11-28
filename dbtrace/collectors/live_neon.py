@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import re
+from urllib.parse import urlparse
+
 import psycopg
 
 from dbtrace.collectors.aws_pg import collect_postgres_grants
@@ -58,9 +61,8 @@ def seed_live_neon_vulnerabilities(conn_str: str) -> dict[str, object]:
 
 def apply_live_neon_fix(conn_str: str, table_name: str = "customers_pii") -> dict[str, object]:
     """Apply a verified SQL remediation directly to the live Neon cloud database."""
-    allowed = {"customers_pii", "payment_cards_pii"}
-    if table_name not in allowed:
-        raise ValueError(f"Unsupported table for live fix: {table_name}")
+    if not re.fullmatch(r"[A-Za-z0-9_]+", table_name):
+        raise ValueError(f"Invalid table name for live fix: {table_name}")
     sql = f"REVOKE ALL PRIVILEGES ON TABLE public.{table_name} FROM PUBLIC;"
     with psycopg.connect(conn_str, autocommit=True) as conn:
         with conn.cursor() as cur:
@@ -148,9 +150,10 @@ def scan_live_neon_environment(conn_str: str) -> tuple[CloudEnvironment, dict[st
         has_app_vuln=True,
         leaked_db_role_id=roles[0].id if roles else None,
     )
+    parsed_host = urlparse(conn_str).hostname or "neon-cloud-postgres"
     rds = RDSInstance(
         id=rds_id,
-        name="ep-frosty-credit (Neon Cloud PG 18)",
+        name=f"{parsed_host.split('.')[0]} (Live PostgreSQL)",
         vpc_id=vpc.id,
         subnet_id=pub_sub.id,
         security_group_ids=[rds_sg.id],
@@ -176,7 +179,7 @@ def scan_live_neon_environment(conn_str: str) -> tuple[CloudEnvironment, dict[st
         db_tables=tables,
     )
     meta = {
-        "host": "ep-frosty-credit-bfm5ne8d.c-5.us-west-2.aws.neon.tech",
+        "host": parsed_host,
         "roles_discovered": len(roles),
         "tables_discovered": len(tables),
         "public_grant_tables": list(public_grants.keys()),

@@ -28,6 +28,17 @@ from dbtrace.schema import (
 )
 
 
+def _read_gcp_http_error(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read().decode("utf-8", errors="ignore")
+        parsed = json.loads(raw)
+        if isinstance(parsed.get("error"), dict):
+            return f"{parsed['error'].get('status', exc.code)}: {parsed['error'].get('message', '')}"[:260]
+        return raw[:240]
+    except Exception:
+        return f"HTTP {exc.code} {exc.reason}"
+
+
 def _gcp_req(url: str, token: str, method: str = "GET", body: dict[str, Any] | None = None) -> dict[str, Any]:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
@@ -81,12 +92,18 @@ def collect_gcp_environment(
                         rules.append(IngressRule(from_port=fp, to_port=tp, protocol=proto, cidr=cidr))
             sgs.append(SecurityGroup(id=str(fw.get("id", fw["name"])), name=fw["name"], vpc_id=vpcs[0].id, ingress_rules=rules))
     except urllib.error.HTTPError as exc:
-        warnings.append(f"GCP Firewalls skipped (HTTP {exc.code}): Compute Engine API disabled or lacking compute.firewalls.list.")
+        warnings.append(f"GCP Firewalls skipped: {_read_gcp_http_error(exc)}")
     except Exception as exc:
         warnings.append(f"GCP Firewalls skipped: {exc}")
 
     if not sgs:
         sgs.append(SecurityGroup(id=f"{env_id}_fw_default", name="gcp-default-firewall", vpc_id=vpcs[0].id, ingress_rules=[]))
+
+    sgs_sorted = sorted(
+        sgs,
+        key=lambda g: -int(any(r.from_port <= 5432 <= r.to_port for r in g.ingress_rules)),
+    )
+    attached_fw_ids = [g.id for g in sgs_sorted[:5]]
 
     # 2. Cloud SQL (PostgreSQL) Instances
     try:
@@ -105,7 +122,7 @@ def collect_gcp_environment(
                     name=inst["name"],
                     vpc_id=vpcs[0].id,
                     subnet_id=subnets[0].id if pub_ipv4 else subnets[1].id,
-                    security_group_ids=[sgs[0].id],
+                    security_group_ids=attached_fw_ids,
                     port=5432,
                     publicly_accessible=pub_ipv4,
                     encrypted=True,
@@ -113,7 +130,7 @@ def collect_gcp_environment(
                 )
             )
     except urllib.error.HTTPError as exc:
-        warnings.append(f"GCP Cloud SQL skipped (HTTP {exc.code}): Cloud SQL Admin API disabled or unauthorized.")
+        warnings.append(f"GCP Cloud SQL skipped: {_read_gcp_http_error(exc)}")
     except Exception as exc:
         warnings.append(f"GCP Cloud SQL skipped: {exc}")
 
@@ -168,12 +185,49 @@ def collect_gcp_environment(
                     )
                 )
     except urllib.error.HTTPError as exc:
-        warnings.append(f"GCP IAM Policy skipped (HTTP {exc.code}).")
+        warnings.append(f"GCP IAM Policy skipped: {_read_gcp_http_error(exc)}")
     except Exception as exc:
         warnings.append(f"GCP IAM scan skipped: {exc}")
 
-    if not principals:
-        principals.append(
+    # 4. Compute Engine VM Instances & Attached Service Accounts
+    sa_by_email = {p.name: p.id for p in principals if p.kind == "role"}
+    try:
+        gce_resp = _gcp_req(
+            f"https://compute.googleapis.com/compute/v1/projects/{proj}/aggregated/instances?maxResults=25",
+            token,
+        )
+        for zone_data in (gce_resp.get("items") or {}).values():
+            for inst in zone_data.get("instances", [])[:20]:
+                sa_list = inst.get("serviceAccounts", [])
+                sa_email = sa_list[0].get("email", "") if sa_list else ""
+                has_ext_ip = any(
+                    bool(ac.get("natIP"))
+                    for ni in inst.get("networkInterfaces", [])
+                    for ac in ni.get("accessConfigs", [])
+                )
+                computes.append(
+                    ComputeResource(
+                        id=str(inst.get("id", inst["name"])),
+                        kind="gcp_gce",
+                        name=inst["name"],
+                        subnet_id=subnets[0].id if has_ext_ip else subnets[1].id,
+                        security_group_ids=attached_fw_ids,
+                        iam_role_id=sa_by_email.get(sa_email),
+                        imdsv2_required=True,
+                        has_public_ip=has_ext_ip,
+                    )
+                )
+    except urllib.error.HTTPError as exc:
+        warnings.append(f"GCP Compute Engine instances skipped: {_read_gcp_http_error(exc)}")
+    except Exception as exc:
+        warnings.append(f"GCP Compute Engine instances skipped: {exc}")
+
+    has_public = any(r.publicly_accessible for r in rds_instances) or any(
+        r.cidr == "0.0.0.0/0" for g in sgs for r in g.ingress_rules
+    )
+    if (has_public or not principals) and not any(p.is_external_entry for p in principals):
+        principals.insert(
+            0,
             IAMPrincipal(
                 id=f"{env_id}_gcp_ext",
                 arn="gcp://external/internet",
@@ -181,7 +235,7 @@ def collect_gcp_environment(
                 kind="user",
                 has_mfa=False,
                 is_external_entry=True,
-            )
+            ),
         )
 
     rds0 = rds_instances[0]

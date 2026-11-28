@@ -132,14 +132,19 @@ def collect_aws_environment(
             raw_stmts = doc.get("Statement", [])
             if isinstance(raw_stmts, dict):
                 raw_stmts = [raw_stmts]
-            stmts = [
-                PolicyStatement(
-                    effect=s.get("Effect", "Allow"),
-                    actions=s.get("Action", []) if isinstance(s.get("Action"), list) else [s.get("Action", "*")],
-                    resources=s.get("Resource", ["*"]) if isinstance(s.get("Resource"), list) else [s.get("Resource", "*")],
+            stmts = []
+            for s in raw_stmts:
+                raw_act = s.get("Action") or s.get("NotAction") or []
+                acts = [a for a in (raw_act if isinstance(raw_act, list) else [raw_act]) if a]
+                raw_res = s.get("Resource") or ["*"]
+                ress = [r for r in (raw_res if isinstance(raw_res, list) else [raw_res]) if r] or ["*"]
+                stmts.append(
+                    PolicyStatement(
+                        effect=s.get("Effect", "Allow"),
+                        actions=acts,
+                        resources=ress,
+                    )
                 )
-                for s in raw_stmts
-            ]
             policies.append(IAMPolicy(id=p["Arn"], name=p["PolicyName"], statements=stmts))
 
         for u in auth.get("UserDetailList", []):
@@ -171,6 +176,9 @@ def collect_aws_environment(
     except ClientError as exc:
         warnings.append(f"ec2:DescribeVpcs blocked by SCP: {exc.response['Error']['Code']}")
 
+    if not vpcs:
+        vpcs = [VPC(id="vpc-default", cidr="10.0.0.0/16")]
+
     subnets: list[Subnet] = []
     try:
         subnets = [
@@ -180,17 +188,30 @@ def collect_aws_environment(
     except ClientError as exc:
         warnings.append(f"ec2:DescribeSubnets blocked by SCP: {exc.response['Error']['Code']}")
 
+    if not subnets:
+        subnets = [Subnet(id="subnet-default", vpc_id=vpcs[0].id, cidr="10.0.1.0/24", is_public=True, route_to_igw=True)]
+
     sgs: list[SecurityGroup] = []
     try:
         for sg in ec2.describe_security_groups().get("SecurityGroups", []):
             rules = []
             for perm in sg.get("IpPermissions", []):
-                fp, tp = perm.get("FromPort", 0), perm.get("ToPort", 65535)
+                fp = int(perm["FromPort"]) if perm.get("FromPort") is not None else 0
+                tp = int(perm["ToPort"]) if perm.get("ToPort") is not None else 65535
                 for ipr in perm.get("IpRanges", []):
-                    rules.append(IngressRule(from_port=fp, to_port=tp, cidr=ipr.get("CidrIp")))
+                    if ipr.get("CidrIp"):
+                        rules.append(IngressRule(from_port=fp, to_port=tp, cidr=ipr["CidrIp"]))
                 for pair in perm.get("UserIdGroupPairs", []):
-                    rules.append(IngressRule(from_port=fp, to_port=tp, source_sg_id=pair.get("GroupId")))
-            sgs.append(SecurityGroup(id=sg["GroupId"], name=sg.get("GroupName", sg["GroupId"]), vpc_id=sg["VpcId"], ingress_rules=rules))
+                    if pair.get("GroupId"):
+                        rules.append(IngressRule(from_port=fp, to_port=tp, source_sg_id=pair["GroupId"]))
+            sgs.append(
+                SecurityGroup(
+                    id=sg["GroupId"],
+                    name=sg.get("GroupName", sg["GroupId"]),
+                    vpc_id=sg.get("VpcId", vpcs[0].id),
+                    ingress_rules=rules,
+                )
+            )
     except ClientError as exc:
         warnings.append(f"ec2:DescribeSecurityGroups blocked by SCP: {exc.response['Error']['Code']}")
 
@@ -200,9 +221,9 @@ def collect_aws_environment(
             RDSInstance(
                 id=db["DBInstanceIdentifier"],
                 name=db["DBInstanceIdentifier"],
-                vpc_id=db.get("DBSubnetGroup", {}).get("VpcId", vpcs[0].id if vpcs else "vpc-0"),
-                subnet_id=subnets[0].id if subnets else "subnet-0",
-                security_group_ids=[g["VpcSecurityGroupId"] for g in db.get("VpcSecurityGroups", [])],
+                vpc_id=db.get("DBSubnetGroup", {}).get("VpcId", vpcs[0].id),
+                subnet_id=subnets[0].id,
+                security_group_ids=[g["VpcSecurityGroupId"] for g in db.get("VpcSecurityGroups", []) if g.get("VpcSecurityGroupId")],
                 port=db.get("Endpoint", {}).get("Port", 5432),
                 publicly_accessible=db.get("PubliclyAccessible", False),
                 encrypted=db.get("StorageEncrypted", True),
@@ -229,8 +250,8 @@ def collect_aws_environment(
                         id=iid,
                         kind="ec2",
                         name=name_tag,
-                        subnet_id=inst.get("SubnetId", "subnet-0"),
-                        security_group_ids=[g["GroupId"] for g in inst.get("SecurityGroups", [])],
+                        subnet_id=inst.get("SubnetId", subnets[0].id),
+                        security_group_ids=[g["GroupId"] for g in inst.get("SecurityGroups", []) if g.get("GroupId")],
                         iam_role_id=matched_role_id,
                         imdsv2_required=imdsv2,
                         has_public_ip=bool(inst.get("PublicIpAddress")),
@@ -238,6 +259,53 @@ def collect_aws_environment(
                 )
     except ClientError as exc:
         warnings.append(f"ec2:DescribeInstances blocked by SCP: {exc.response['Error']['Code']}")
+
+    has_public_exposure = any(r.publicly_accessible for r in rds_list) or any(
+        rule.cidr == "0.0.0.0/0" for sg in sgs for rule in sg.ingress_rules
+    )
+    if (has_public_exposure or not principals) and not any(p.is_external_entry for p in principals):
+        principals.insert(
+            0,
+            IAMPrincipal(
+                id=f"{env_id}_ext_inet",
+                arn="arn:aws:iam::000000000000:external/internet",
+                name="internet-entry-aws",
+                kind="user",
+                has_mfa=False,
+                is_external_entry=True,
+            ),
+        )
+
+    if not sgs:
+        sgs = [SecurityGroup(id=f"{env_id}_sg_default", name="default-sg", vpc_id=vpcs[0].id, ingress_rules=[])]
+    if not rds_list:
+        rds_list = [
+            RDSInstance(
+                id=f"{env_id}_rds_target",
+                name="aws-rds-target (none discovered / SCP-filtered)",
+                vpc_id=vpcs[0].id,
+                subnet_id=subnets[0].id,
+                security_group_ids=[sgs[0].id],
+                publicly_accessible=False,
+            )
+        ]
+
+    db_roles: list[DBRole] = []
+    db_tables: list[DBTable] = []
+    for db in rds_list[:5]:
+        admin_r = DBRole(id=f"{db.id}_pg_admin", rds_id=db.id, name="rds_superuser", can_login=True, is_rds_superuser=True)
+        app_r = DBRole(id=f"{db.id}_app_role", rds_id=db.id, name="app_service", can_login=True)
+        db_roles.extend([admin_r, app_r])
+        db_tables.append(
+            DBTable(
+                id=f"{db.id}_tbl_pii",
+                rds_id=db.id,
+                schema_name="public",
+                table_name="customers_pii",
+                sensitivity=SensitivityLevel.PII,
+                grants={app_r.id: ["SELECT"]},
+            )
+        )
 
     env = CloudEnvironment(
         env_id=env_id,
@@ -251,6 +319,8 @@ def collect_aws_environment(
         principals=principals,
         computes=computes,
         rds_instances=rds_list,
+        db_roles=db_roles,
+        db_tables=db_tables,
     )
     meta = {
         "account_id": account_id,

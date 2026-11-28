@@ -353,9 +353,18 @@ export default function EnterpriseSecurityConsole() {
     if (simTimerRef.current) clearInterval(simTimerRef.current);
 
     Promise.all([
-      fetch(`${API_BASE}/environments/${selectedEnv}/graph`).then((r) => r.json()),
-      fetch(`${API_BASE}/environments/${selectedEnv}/paths`).then((r) => r.json()),
-      fetch(`${API_BASE}/environments/${selectedEnv}/remediate`).then((r) => r.json()),
+      fetch(`${API_BASE}/environments/${selectedEnv}/graph`).then(async (r) => {
+        if (!r.ok) throw new Error(`Graph load failed (${r.status})`);
+        return r.json();
+      }),
+      fetch(`${API_BASE}/environments/${selectedEnv}/paths`).then(async (r) => {
+        if (!r.ok) throw new Error(`Paths load failed (${r.status})`);
+        return r.json();
+      }),
+      fetch(`${API_BASE}/environments/${selectedEnv}/remediate`).then(async (r) => {
+        if (!r.ok) throw new Error(`Remediation load failed (${r.status})`);
+        return r.json();
+      }),
     ])
       .then(([g, p, rem]) => {
         setNodes(g.nodes || []);
@@ -366,7 +375,10 @@ export default function EnterpriseSecurityConsole() {
         setRemediations(rem.remediations || []);
         setSelectedPath(pathList.length > 0 ? pathList[0] : null);
       })
-      .catch((err) => console.error("Failed to load environment:", err))
+      .catch((err) => {
+        console.error("Failed to load environment:", err);
+        showToast(`Failed to load ${selectedEnv}: ${err.message || err}`);
+      })
       .finally(() => setLoading(false));
   }, [selectedEnv]);
 
@@ -396,9 +408,15 @@ export default function EnterpriseSecurityConsole() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ env_id: selectedEnv, toggles: updatedToggles }),
     })
-      .then((r) => r.json())
+      .then(async (r) => {
+        if (!r.ok) {
+          const err = await r.json().catch(() => ({ detail: `HTTP ${r.status}` }));
+          throw new Error(err.detail || `Simulation failed (${r.status})`);
+        }
+        return r.json();
+      })
       .then((data: WhatIfResult) => setWhatIfResult(data))
-      .catch((err) => showToast("Simulation error: " + err))
+      .catch((err) => showToast("Simulation error: " + (err.message || err)))
       .finally(() => setWhatIfLoading(false));
   };
 

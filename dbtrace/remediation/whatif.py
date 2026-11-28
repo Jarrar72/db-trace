@@ -86,7 +86,8 @@ def simulate_what_if(
     # 3. Database role inheritance
     if not toggles.db_role_inheritance:
         for role in sim_env.db_roles:
-            role.member_of = []
+            role.member_of_ids = []
+            role.inherit = False
             if not role.is_rds_superuser:
                 role.is_superuser = False
         changes_made.append("Disabled transitive role inheritance (NOINHERIT) and stripped non-admin SUPERUSER flags")
