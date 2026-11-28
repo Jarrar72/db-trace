@@ -45,7 +45,21 @@ export function SparklineKpiCard({
   onClick,
   delay = 0,
 }: SparklineKpiCardProps) {
-  const chartData = sparkData.map((v, idx) => ({ idx, v }));
+  const safeId = title.replace(/[^a-zA-Z0-9]/g, "") || "kpi";
+  const vals = sparkData.length >= 2 ? sparkData : [0, ...sparkData, 1];
+  const minVal = Math.min(...vals);
+  const maxVal = Math.max(...vals);
+  const range = maxVal - minVal || 1;
+  const w = 72;
+  const h = 28;
+  const pts = vals.map((v, i) => {
+    const x = (i / Math.max(1, vals.length - 1)) * w;
+    const y = h - 4 - ((v - minVal) / range) * (h - 8);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  });
+  const linePoints = pts.join(" ");
+  const areaPoints = `0,${h} ${linePoints} ${w},${h}`;
+
   const deltaStyle =
     deltaType === "danger"
       ? "bg-red-50 text-red-700 ring-1 ring-red-200/80"
@@ -61,30 +75,30 @@ export function SparklineKpiCard({
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35, delay, ease: "easeOut" }}
       onClick={onClick}
-      className={`enterprise-card rounded-2xl p-4 flex flex-col justify-between ${
+      className={`enterprise-card overflow-hidden rounded-2xl p-4 flex flex-col justify-between ${
         onClick ? "cursor-pointer" : ""
       }`}
     >
       <div className="flex items-start justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 truncate">
           {title}
         </span>
         <div
-          className="flex h-7 w-7 items-center justify-center rounded-lg"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg"
           style={{ backgroundColor: `${accentColor}15`, color: accentColor }}
         >
           <Icon className="h-3.5 w-3.5" />
         </div>
       </div>
 
-      <div className="mt-2 flex items-end justify-between gap-2">
-        <div>
-          <div className="text-2xl font-extrabold tracking-tight text-slate-900 tabular-nums">
+      <div className="mt-2.5 flex items-end justify-between gap-2 min-w-0">
+        <div className="min-w-0 flex-1">
+          <div className="text-2xl font-extrabold tracking-tight text-slate-900 tabular-nums truncate">
             {value}
           </div>
-          <div className="mt-1 flex items-center gap-1.5">
+          <div className="mt-1 flex items-center gap-1.5 min-w-0">
             {delta && (
-              <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${deltaStyle}`}>
+              <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${deltaStyle}`}>
                 {delta}
               </span>
             )}
@@ -92,26 +106,27 @@ export function SparklineKpiCard({
           </div>
         </div>
 
-        <div className="h-10 w-20 shrink-0">
-          <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={chartData}>
-              <defs>
-                <linearGradient id={`spark-${title.replace(/\s+/g, "")}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="5%" stopColor={accentColor} stopOpacity={0.32} />
-                  <stop offset="95%" stopColor={accentColor} stopOpacity={0.0} />
-                </linearGradient>
-              </defs>
-              <Area
-                type="monotone"
-                dataKey="v"
-                stroke={accentColor}
-                strokeWidth={2}
-                fill={`url(#spark-${title.replace(/\s+/g, "")})`}
-                isAnimationActive={true}
-              />
-            </AreaChart>
-          </ResponsiveContainer>
-        </div>
+        <svg
+          viewBox={`0 0 ${w} ${h}`}
+          className="h-7 w-[72px] shrink-0 overflow-hidden"
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id={`spark-${safeId}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={accentColor} stopOpacity={0.28} />
+              <stop offset="100%" stopColor={accentColor} stopOpacity={0.02} />
+            </linearGradient>
+          </defs>
+          <polygon points={areaPoints} fill={`url(#spark-${safeId})`} />
+          <polyline
+            fill="none"
+            stroke={accentColor}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            points={linePoints}
+          />
+        </svg>
       </div>
     </motion.div>
   );
@@ -201,7 +216,7 @@ export function RiskTrendAreaChart({ currentRisk }: { currentRisk: number }) {
     i === TREND_DATA.length - 1 ? { ...d, exposure: Math.round(currentRisk) } : d
   );
   return (
-    <div className="h-[220px] w-full">
+    <div className="h-[220px] w-full overflow-hidden">
       <ResponsiveContainer width="100%" height="100%">
         <AreaChart data={data} margin={{ top: 8, right: 12, left: -18, bottom: 0 }}>
           <defs>
@@ -274,7 +289,7 @@ export function ShapWaterfallChart({ items }: { items: ShapItem[] }) {
   }
 
   return (
-    <div className="h-[280px] w-full">
+    <div className="h-[280px] w-full overflow-hidden">
       <ResponsiveContainer width="100%" height="100%">
         <BarChart data={data} layout="vertical" margin={{ top: 6, right: 28, left: 20, bottom: 6 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" horizontal={false} />
@@ -315,20 +330,28 @@ export function ShapWaterfallChart({ items }: { items: ShapItem[] }) {
 /* ============================================================================
  * 5. 6-Model Benchmark Grouped Bar Chart
  * ==========================================================================*/
-const BENCHMARK_DATA = [
-  { model: "B0: CIS Rules", Precision: 26.0, Recall: 22.0, F1: 23.9 },
-  { model: "B1: Graph Only", Precision: 24.1, Recall: 89.8, F1: 38.0 },
-  { model: "B2: LogReg", Precision: 68.3, Recall: 71.2, F1: 69.7 },
-  { model: "B3: Random Forest", Precision: 94.2, Recall: 83.1, F1: 88.3 },
-  { model: "B4: PyG GNN", Precision: 77.8, Recall: 94.9, F1: 85.5 },
+const DEFAULT_BENCHMARK_DATA = [
+  { model: "B0: CIS Rules", Precision: 24.8, Recall: 59.9, F1: 35.1 },
+  { model: "B1: Graph Only", Precision: 32.3, Recall: 94.3, F1: 48.1 },
+  { model: "B2: LogReg", Precision: 99.5, Recall: 100.0, F1: 99.7 },
+  { model: "B3: XGBoost Tab", Precision: 100.0, Recall: 100.0, F1: 100.0 },
+  { model: "B4: PyG GNN", Precision: 82.9, Recall: 98.4, F1: 90.0 },
   { model: "B5: GNN+XGBoost", Precision: 100.0, Recall: 100.0, F1: 100.0 },
 ];
 
-export function ModelBenchmarkChart() {
+export interface BenchmarkPoint {
+  model: string;
+  Precision: number;
+  Recall: number;
+  F1: number;
+}
+
+export function ModelBenchmarkChart({ data }: { data?: BenchmarkPoint[] }) {
+  const chartData = data && data.length > 0 ? data : DEFAULT_BENCHMARK_DATA;
   return (
-    <div className="h-[290px] w-full">
+    <div className="h-[290px] w-full overflow-hidden">
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={BENCHMARK_DATA} margin={{ top: 10, right: 16, left: -12, bottom: 4 }}>
+        <BarChart data={chartData} margin={{ top: 10, right: 16, left: -12, bottom: 4 }}>
           <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
           <XAxis dataKey="model" tick={{ fontSize: 11, fill: "#475569", fontWeight: 600 }} axisLine={false} tickLine={false} />
           <YAxis domain={[0, 100]} unit="%" tick={{ fontSize: 11, fill: "#64748B" }} axisLine={false} tickLine={false} />

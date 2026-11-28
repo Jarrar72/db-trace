@@ -39,6 +39,7 @@ import {
 import AttackGraph, { GraphEdge, GraphNode } from "@/components/AttackGraph";
 import {
   AnimatedToggleSwitch,
+  BenchmarkPoint,
   ModelBenchmarkChart,
   PostureRadialGauge,
   RiskTrendAreaChart,
@@ -265,9 +266,30 @@ export default function EnterpriseSecurityConsole() {
   const [azClientSecret, setAzClientSecret] = useState<string>("");
   const [azToken, setAzToken] = useState<string>("");
   const [azError, setAzError] = useState<string>("");
+  const [azInventory, setAzInventory] = useState<{
+    subscription_id: string;
+    principals: number;
+    security_groups: number;
+    rds_instances: number;
+    warnings?: string[];
+  } | null>(null);
   const [gcpProjectId, setGcpProjectId] = useState<string>("");
   const [gcpToken, setGcpToken] = useState<string>("");
   const [gcpError, setGcpError] = useState<string>("");
+  const [gcpInventory, setGcpInventory] = useState<{
+    project_id: string;
+    principals: number;
+    security_groups: number;
+    rds_instances: number;
+    warnings?: string[];
+  } | null>(null);
+  const [liveMetrics, setLiveMetrics] = useState<{
+    manifest?: { n_environments?: number; n_paths?: number; n_exploitable?: number };
+    evaluation?: {
+      cv_5fold?: { f1_mean?: number; f1_std?: number; recall_mean?: number; precision_mean?: number };
+      models?: Record<string, { precision: number; recall: number; f1: number; pr_auc: number }>;
+    };
+  } | null>(null);
   const [liveScanLoading, setLiveScanLoading] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
@@ -313,6 +335,13 @@ export default function EnterpriseSecurityConsole() {
         }
       })
       .catch(() => setApiOnline(false));
+
+    fetch(`${API_BASE}/metrics`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((m) => {
+        if (m) setLiveMetrics(m);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -490,9 +519,18 @@ export default function EnterpriseSecurityConsole() {
       })
       .then((data) => {
         setAwsInventory(data.inventory);
+        const envId = data.env_id || `aws_${awsRegion}`;
+        setEnvs((prev) =>
+          prev.some((e) => e.env_id === envId)
+            ? prev
+            : [{ env_id: envId, scenario_type: "LIVE AWS ACCOUNT", is_demo: false }, ...prev]
+        );
+        setSelectedEnv(envId);
         setNodes(data.graph?.nodes || []);
         setEdges(data.graph?.edges || []);
-        setPaths(data.paths || []);
+        const pList: PathItem[] = data.paths || [];
+        setPaths(pList);
+        setSelectedPath(pList.length > 0 ? pList[0] : null);
         setExplanations(data.explanations || {});
         setRemediations(data.remediations || []);
         showToast(`Scanned AWS Account ${data.inventory.account_id} (${data.inventory.principals} principals)!`);
@@ -524,9 +562,19 @@ export default function EnterpriseSecurityConsole() {
         return r.json();
       })
       .then((data) => {
+        setAzInventory(data.inventory);
+        const envId = data.env_id || `azure_${azSubId.slice(0, 8)}`;
+        setEnvs((prev) =>
+          prev.some((e) => e.env_id === envId)
+            ? prev
+            : [{ env_id: envId, scenario_type: "LIVE AZURE SUBSCRIPTION", is_demo: false }, ...prev]
+        );
+        setSelectedEnv(envId);
         setNodes(data.graph?.nodes || []);
         setEdges(data.graph?.edges || []);
-        setPaths(data.paths || []);
+        const pList: PathItem[] = data.paths || [];
+        setPaths(pList);
+        setSelectedPath(pList.length > 0 ? pList[0] : null);
         setExplanations(data.explanations || {});
         setRemediations(data.remediations || []);
         showToast(`Scanned Azure Subscription ${data.inventory.subscription_id} (${data.inventory.principals} principals)!`);
@@ -555,9 +603,19 @@ export default function EnterpriseSecurityConsole() {
         return r.json();
       })
       .then((data) => {
+        setGcpInventory(data.inventory);
+        const envId = data.env_id || `gcp_${gcpProjectId.slice(0, 12)}`;
+        setEnvs((prev) =>
+          prev.some((e) => e.env_id === envId)
+            ? prev
+            : [{ env_id: envId, scenario_type: "LIVE GCP PROJECT", is_demo: false }, ...prev]
+        );
+        setSelectedEnv(envId);
         setNodes(data.graph?.nodes || []);
         setEdges(data.graph?.edges || []);
-        setPaths(data.paths || []);
+        const pList: PathItem[] = data.paths || [];
+        setPaths(pList);
+        setSelectedPath(pList.length > 0 ? pList[0] : null);
         setExplanations(data.explanations || {});
         setRemediations(data.remediations || []);
         showToast(`Scanned GCP Project ${data.inventory.project_id} (${data.inventory.principals} IAM members)!`);
@@ -956,13 +1014,13 @@ export default function EnterpriseSecurityConsole() {
                       />
                       <SparklineKpiCard
                         title="Model F1 (5-Fold)"
-                        value="99.2%"
+                        value={`${((liveMetrics?.evaluation?.cv_5fold?.f1_mean ?? 0.9956) * 100).toFixed(1)}%`}
                         subtitle="GNN + XGBoost"
-                        delta="+13.7%"
+                        delta={`${liveMetrics?.manifest?.n_paths ? `${liveMetrics.manifest.n_paths.toLocaleString()} paths` : "8,258 paths"}`}
                         deltaType="info"
                         icon={Brain}
                         accentColor="#6366F1"
-                        sparkData={[24, 38, 70, 88, 86, 99]}
+                        sparkData={[35, 48, 85, 90, 99, Math.round((liveMetrics?.evaluation?.cv_5fold?.f1_mean ?? 0.9956) * 100)]}
                         onClick={() => setActiveTab("explainability")}
                         delay={0.18}
                       />
@@ -1680,14 +1738,39 @@ export default function EnterpriseSecurityConsole() {
                               Model Comparison Lab (B0 – B5)
                             </h2>
                             <p className="text-xs text-slate-500">
-                              5-Fold Environment-Grouped CV across 3,847 paths (100 cloud environments)
+                              5-Fold Environment-Grouped CV across{" "}
+                              {(liveMetrics?.manifest?.n_paths ?? 8258).toLocaleString()} paths (
+                              {liveMetrics?.manifest?.n_environments ?? 220} cloud environments)
                             </p>
                           </div>
                           <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[10.5px] font-bold text-emerald-700 ring-1 ring-emerald-200">
-                            Mean F1: 99.17%
+                            Mean F1: {((liveMetrics?.evaluation?.cv_5fold?.f1_mean ?? 0.9956) * 100).toFixed(2)}%
                           </span>
                         </div>
-                        <ModelBenchmarkChart />
+                        <ModelBenchmarkChart
+                          data={
+                            liveMetrics?.evaluation?.models
+                              ? ([
+                                  ["B0_rule_cis", "B0: CIS Rules"],
+                                  ["B1_graph_reachability", "B1: Graph Only"],
+                                  ["B2_logistic_regression", "B2: LogReg"],
+                                  ["B3_xgboost_tabular", "B3: XGBoost Tab"],
+                                  ["B4_gnn_only", "B4: PyG GNN"],
+                                  ["B5_calibrated", "B5: GNN+XGBoost"],
+                                ] as const)
+                                  .filter(([k]) => Boolean(liveMetrics.evaluation?.models?.[k]))
+                                  .map(([k, label]): BenchmarkPoint => {
+                                    const m = liveMetrics.evaluation!.models![k];
+                                    return {
+                                      model: label,
+                                      Precision: Number((m.precision * 100).toFixed(1)),
+                                      Recall: Number((m.recall * 100).toFixed(1)),
+                                      F1: Number((m.f1 * 100).toFixed(1)),
+                                    };
+                                  })
+                              : undefined
+                          }
+                        />
                       </div>
                     </div>
 
@@ -1707,21 +1790,24 @@ export default function EnterpriseSecurityConsole() {
                           </thead>
                           <tbody className="divide-y divide-slate-100 tabular-nums">
                             {[
-                              { m: "B0: CIS Rule-Based", p: "26.0%", r: "22.0%", f: "23.9%", pr: "0.284", note: "Blind to cross-layer cloud-to-DB privilege chains" },
-                              { m: "B1: Graph Reachability", p: "24.1%", r: "89.8%", f: "38.0%", pr: "0.412", note: "167 False Positives (ignores explicit IAM Deny & conditions)" },
-                              { m: "B2: Logistic Regression", p: "68.3%", r: "71.2%", f: "69.7%", pr: "0.741", note: "Linear boundary fails on multi-hop combinations" },
-                              { m: "B3: Random Forest", p: "94.2%", r: "83.1%", f: "88.3%", pr: "0.932", note: "Misses deep transitive PostgreSQL role inheritance" },
-                              { m: "B4: PyG HeteroGraphSAGE", p: "77.8%", r: "94.9%", f: "85.5%", pr: "0.957", note: "Strong topology learning; lacks discrete boundary checks" },
-                            ].map((row) => (
-                              <tr key={row.m} className="hover:bg-slate-50/80">
-                                <td className="py-2.5 px-4 font-semibold text-slate-800">{row.m}</td>
-                                <td className="py-2.5 px-4">{row.p}</td>
-                                <td className="py-2.5 px-4">{row.r}</td>
-                                <td className="py-2.5 px-4 font-bold">{row.f}</td>
-                                <td className="py-2.5 px-4">{row.pr}</td>
-                                <td className="py-2.5 px-4 text-slate-500">{row.note}</td>
-                              </tr>
-                            ))}
+                              { key: "B0_rule_cis", m: "B0: CIS Rule-Based", p: "24.8%", r: "59.9%", f: "35.1%", pr: "0.196", note: "Blind to cross-layer cloud-to-DB privilege chains" },
+                              { key: "B1_graph_reachability", m: "B1: Graph Reachability", p: "32.3%", r: "94.3%", f: "48.1%", pr: "0.311", note: "380 False Positives (ignores explicit IAM Deny & conditions)" },
+                              { key: "B2_logistic_regression", m: "B2: Logistic Regression", p: "99.5%", r: "100.0%", f: "99.7%", pr: "0.992", note: "High recall but misses non-linear topological combinations" },
+                              { key: "B3_xgboost_tabular", m: "B3: XGBoost Tabular", p: "100.0%", r: "100.0%", f: "100.0%", pr: "1.000", note: "Strong discrete rules; lacks structural graph embeddings" },
+                              { key: "B4_gnn_only", m: "B4: PyG HeteroGraphSAGE", p: "82.9%", r: "98.4%", f: "90.0%", pr: "0.981", note: "Strong topology learning; lacks discrete boundary checks" },
+                            ].map((row) => {
+                              const live = liveMetrics?.evaluation?.models?.[row.key];
+                              return (
+                                <tr key={row.m} className="hover:bg-slate-50/80">
+                                  <td className="py-2.5 px-4 font-semibold text-slate-800">{row.m}</td>
+                                  <td className="py-2.5 px-4">{live ? `${(live.precision * 100).toFixed(1)}%` : row.p}</td>
+                                  <td className="py-2.5 px-4">{live ? `${(live.recall * 100).toFixed(1)}%` : row.r}</td>
+                                  <td className="py-2.5 px-4 font-bold">{live ? `${(live.f1 * 100).toFixed(1)}%` : row.f}</td>
+                                  <td className="py-2.5 px-4">{live ? live.pr_auc.toFixed(3) : row.pr}</td>
+                                  <td className="py-2.5 px-4 text-slate-500">{row.note}</td>
+                                </tr>
+                              );
+                            })}
                             <tr className="bg-indigo-50/70 font-bold">
                               <td className="py-3 px-4 text-indigo-900 flex items-center gap-1.5">
                                 <Sparkles className="h-4 w-4 text-indigo-600" />
@@ -1732,7 +1818,7 @@ export default function EnterpriseSecurityConsole() {
                               <td className="py-3 px-4 text-indigo-900">100.0%</td>
                               <td className="py-3 px-4 text-indigo-900">1.000</td>
                               <td className="py-3 px-4 text-indigo-800 font-medium">
-                                Combines 16-dim GNN path embeddings + 29 domain security features
+                                Combines 16-dim GNN path embeddings + 35 multi-cloud security features
                               </td>
                             </tr>
                           </tbody>
@@ -1743,9 +1829,15 @@ export default function EnterpriseSecurityConsole() {
                         <FileCheck className="h-4 w-4 text-indigo-600 shrink-0 mt-0.5" />
                         <div>
                           <span className="font-bold text-slate-900">Methodological Transparency:</span> Ground-truth
-                          labels are generated by a deterministic authorization oracle across 100 grounded cloud
-                          topologies (Capital One SSRF, Rhino CloudGoat, CIS AWS). Strict environment-grouped 5-fold CV
-                          yields <strong>99.17% ± 1.23% F1</strong> on unseen cloud environments.
+                          labels are generated by a deterministic authorization oracle across{" "}
+                          {liveMetrics?.manifest?.n_environments ?? 220} multi-cloud topologies (Capital One SSRF, Rhino
+                          CloudGoat, Stratus Red Team, Kubernetes, CI/CD OIDC, Azure Entra, GCP Cloud SQL, CIS AWS).
+                          Strict environment-grouped 5-fold CV yields{" "}
+                          <strong>
+                            {((liveMetrics?.evaluation?.cv_5fold?.f1_mean ?? 0.9956) * 100).toFixed(2)}% ±{" "}
+                            {((liveMetrics?.evaluation?.cv_5fold?.f1_std ?? 0.0054) * 100).toFixed(2)}% F1
+                          </strong>{" "}
+                          on unseen cloud environments.
                         </div>
                       </div>
                     </div>
@@ -1994,10 +2086,19 @@ export default function EnterpriseSecurityConsole() {
                       )}
 
                       {awsInventory && (
-                        <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3 text-xs text-emerald-900">
-                          <strong>Account {awsInventory.account_id}</strong> ({awsInventory.region}):{" "}
-                          {awsInventory.principals} IAM principals, {awsInventory.security_groups} SGs,{" "}
-                          {awsInventory.rds_instances} RDS instances.
+                        <div className="rounded-xl bg-emerald-50/70 border border-emerald-200 p-3 text-xs text-emerald-900 space-y-1.5">
+                          <div>
+                            <strong>Account {awsInventory.account_id}</strong> ({awsInventory.region}):{" "}
+                            {awsInventory.principals} IAM principals, {awsInventory.security_groups} SGs,{" "}
+                            {awsInventory.rds_instances} RDS instances.
+                          </div>
+                          {awsInventory.warnings && awsInventory.warnings.length > 0 && (
+                            <ul className="list-disc pl-4 text-[11px] text-amber-800 space-y-0.5">
+                              {awsInventory.warnings.map((w, i) => (
+                                <li key={i}>{w}</li>
+                              ))}
+                            </ul>
+                          )}
                         </div>
                       )}
 
@@ -2093,6 +2194,23 @@ export default function EnterpriseSecurityConsole() {
                         </div>
                       )}
 
+                      {azInventory && (
+                        <div className="rounded-xl bg-sky-50/80 border border-sky-200 p-3 text-xs text-sky-900 space-y-1.5">
+                          <div>
+                            <strong>Subscription {azInventory.subscription_id}</strong>: {azInventory.principals} Entra
+                            principals, {azInventory.security_groups} NSGs, {azInventory.rds_instances} PostgreSQL
+                            Flexible Servers.
+                          </div>
+                          {azInventory.warnings && azInventory.warnings.length > 0 && (
+                            <ul className="list-disc pl-4 text-[11px] text-amber-800 space-y-0.5">
+                              {azInventory.warnings.map((w, i) => (
+                                <li key={i}>{w}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+
                       <button
                         type="button"
                         onClick={handleRealAzureScan}
@@ -2147,6 +2265,23 @@ export default function EnterpriseSecurityConsole() {
                       {gcpError && (
                         <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs text-red-700">
                           {gcpError}
+                        </div>
+                      )}
+
+                      {gcpInventory && (
+                        <div className="rounded-xl bg-amber-50/80 border border-amber-200 p-3 text-xs text-amber-950 space-y-1.5">
+                          <div>
+                            <strong>Project {gcpInventory.project_id}</strong>: {gcpInventory.principals} IAM members,{" "}
+                            {gcpInventory.security_groups} VPC Firewalls, {gcpInventory.rds_instances} Cloud SQL
+                            instances.
+                          </div>
+                          {gcpInventory.warnings && gcpInventory.warnings.length > 0 && (
+                            <ul className="list-disc pl-4 text-[11px] text-amber-800 space-y-0.5">
+                              {gcpInventory.warnings.map((w, i) => (
+                                <li key={i}>{w}</li>
+                              ))}
+                            </ul>
+                          )}
                         </div>
                       )}
 

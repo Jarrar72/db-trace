@@ -347,7 +347,10 @@ def list_environments() -> list[dict[str, object]]:
         items.append({"env_id": "live_neon_cloud", "scenario_type": "LIVE NEON CLOUD POSTGRES", "is_demo": True})
     items.append({"env_id": "demo_capital_one", "scenario_type": "Capital One 2019 SSRF Replay", "is_demo": True})
     if envs_dir.exists():
-        for f in sorted(envs_dir.glob("*.json"))[:25]:
+        all_files = sorted(envs_dir.glob("*.json"))
+        live_files = [f for f in all_files if f.stem.startswith(("aws_", "azure_", "gcp_"))]
+        synth_files = [f for f in all_files if not f.stem.startswith(("aws_", "azure_", "gcp_"))][:25]
+        for f in live_files + synth_files:
             env = CloudEnvironment.model_validate_json(f.read_text(encoding="utf-8"))
             items.append({"env_id": env.env_id, "scenario_type": env.scenario_type, "is_demo": False})
     return items
@@ -489,11 +492,16 @@ def scan_real_aws(req: AwsScanRequest) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"AWS connection failed: {exc}") from exc
 
+    envs_dir = _data_dir() / "envs"
+    envs_dir.mkdir(parents=True, exist_ok=True)
+    (envs_dir / f"{env.env_id}.json").write_text(env.model_dump_json(indent=2), encoding="utf-8")
+
     graph = graph_to_cytoscape_elements(env)
     scored, explanations = _score_env_paths(env)
     logs = generate_env_logs(env, n_days=30, seed=settings.random_seed)
     recs = recommend_remediations(env, logs)
     return {
+        "env_id": env.env_id,
         "inventory": {
             "account_id": meta["account_id"],
             "caller_arn": meta["caller_arn"],
@@ -532,11 +540,16 @@ def scan_real_azure(req: AzureScanRequest) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Azure connection failed: {exc}") from exc
 
+    envs_dir = _data_dir() / "envs"
+    envs_dir.mkdir(parents=True, exist_ok=True)
+    (envs_dir / f"{env.env_id}.json").write_text(env.model_dump_json(indent=2), encoding="utf-8")
+
     graph = graph_to_cytoscape_elements(env)
     scored, explanations = _score_env_paths(env)
     logs = generate_env_logs(env, n_days=30, seed=settings.random_seed)
     recs = recommend_remediations(env, logs)
     return {
+        "env_id": env.env_id,
         "inventory": {**meta, "collect_ms": t_collect},
         "graph": graph,
         "paths": scored,
@@ -558,11 +571,16 @@ def scan_real_gcp(req: GcpScanRequest) -> dict:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"GCP connection failed: {exc}") from exc
 
+    envs_dir = _data_dir() / "envs"
+    envs_dir.mkdir(parents=True, exist_ok=True)
+    (envs_dir / f"{env.env_id}.json").write_text(env.model_dump_json(indent=2), encoding="utf-8")
+
     graph = graph_to_cytoscape_elements(env)
     scored, explanations = _score_env_paths(env)
     logs = generate_env_logs(env, n_days=30, seed=settings.random_seed)
     recs = recommend_remediations(env, logs)
     return {
+        "env_id": env.env_id,
         "inventory": {**meta, "collect_ms": t_collect},
         "graph": graph,
         "paths": scored,
