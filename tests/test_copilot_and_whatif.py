@@ -76,11 +76,24 @@ def test_api_copilot_and_whatif_endpoints():
     assert "answer" in d_chat
     assert len(d_chat["evidence"]) > 0
 
+    r_base = client.get("/api/what-if/baseline/demo_capital_one")
+    assert r_base.status_code == 200
+    base_tog = r_base.json()
+    assert "port_5432_open" in base_tog
+
+    # Test toggling individual controls on and back off
+    r_whatif_imdsv2 = client.post("/api/what-if/simulate", json={
+        "env_id": "demo_capital_one",
+        "toggles": {**base_tog, "imdsv2_required": True},
+    })
+    assert r_whatif_imdsv2.status_code == 200
+    assert r_whatif_imdsv2.json()["paths_eliminated"] >= 1
+
     r_whatif = client.post("/api/what-if/simulate", json={
         "env_id": "demo_capital_one",
         "toggles": {
             "port_5432_open": False,
-            "iam_admin_access": True,
+            "iam_admin_access": False,
             "db_role_inheritance": False,
             "rds_public": False,
             "imdsv2_required": True,
@@ -89,13 +102,29 @@ def test_api_copilot_and_whatif_endpoints():
     assert r_whatif.status_code == 200
     d_whatif = r_whatif.json()
     assert d_whatif["paths_eliminated"] >= 1
-    assert d_whatif["status"] == "Verified Safe-to-Apply"
+    assert "highlighted_node_ids" in d_whatif
 
     r_rep = client.get("/api/reports/assessment/demo_capital_one")
     assert r_rep.status_code == 200
     d_rep = r_rep.json()
     assert d_rep["risk_level"] == "CRITICAL"
-    assert len(d_rep["compliance_findings"]) > 0
+    assert len(d_rep["compliance_findings"]) >= 5
+    assert "resource_inventory" in d_rep
+
+    r_pdf = client.get("/api/reports/assessment/demo_capital_one/pdf")
+    assert r_pdf.status_code == 200
+    assert r_pdf.headers["content-type"].startswith("application/pdf")
+    assert r_pdf.content.startswith(b"%PDF-")
+
+    # Copilot named-resource forensic query + clean environment check
+    r_named = client.post("/api/copilot/chat", json={"env_id": "demo_capital_one", "message": "Tell me about waf-ec2-role"})
+    assert r_named.status_code == 200
+    assert "waf-ec2-role" in r_named.json()["answer"]
+
+    clean_env = build_scenario("demo_clean_test", "benign_least_privilege", seed=77)
+    clean_paths = [p.model_dump() for p in enumerate_and_label_paths(clean_env)]
+    clean_ans = answer_copilot_query("Why is my database at risk?", clean_env, clean_paths, {}, [])
+    assert "0 exploitable" in clean_ans.answer
 
 
 def test_azure_and_gcp_collector_edge_cases(monkeypatch):

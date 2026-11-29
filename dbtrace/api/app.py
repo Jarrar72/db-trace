@@ -11,6 +11,7 @@ import numpy as np
 import shap
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from dbtrace.collectors.aws_pg import collect_aws_environment
@@ -33,8 +34,9 @@ from dbtrace.logs.generator import generate_env_logs
 from dbtrace.models.gnn import HeteroPathEncoder
 from dbtrace.models.train import train_and_evaluate
 from dbtrace.remediation.engine import recommend_remediations
-from dbtrace.remediation.whatif import WhatIfToggles, simulate_what_if
+from dbtrace.remediation.whatif import WhatIfToggles, detect_baseline_toggles, simulate_what_if
 from dbtrace.reports.generator import generate_executive_report
+from dbtrace.reports.pdf_builder import build_audit_pdf_bytes
 from dbtrace.schema import AccessPathRecord, CloudEnvironment
 
 app = FastAPI(title="DB-TRACE API", version="0.2.0")
@@ -160,99 +162,190 @@ def _load_bundle(sample_env: CloudEnvironment) -> dict | None:
 
 
 def _build_attack_steps(env: CloudEnvironment, p: AccessPathRecord) -> list[dict[str, str]]:
-    """Produce a plain-English step-by-step chain explaining HOW this path works (or why it's blocked)."""
+    """Produce a crystal-clear 6-stage plain-English chain matching the 6 graph columns."""
     prin_map = {x.id: x for x in env.principals}
     comp_map = {x.id: x for x in env.computes}
+    sg_map = {x.id: x for x in env.security_groups}
     rds_map = {x.id: x for x in env.rds_instances}
     role_map = {x.id: x for x in env.db_roles}
     tbl_map = {x.id: x for x in env.db_tables}
 
     entry = prin_map.get(p.entry_principal_id)
     comp = comp_map.get(p.compute_id) if p.compute_id else None
+    src_sg = sg_map.get(p.source_sg_id) if p.source_sg_id else None
+    rds_sg = sg_map.get(p.rds_sg_id) if p.rds_sg_id else None
     rds = rds_map.get(p.rds_id)
     db_role = role_map.get(p.db_role_id)
     tbl = tbl_map.get(p.db_table_id)
+    reason = p.failure_reason or ""
 
-    steps: list[dict[str, str]] = []
-    steps.append({
-        "stage": "1. Entry Identity",
-        "mitre": "T1078.004 (Cloud Accounts)",
-        "resource": entry.name if entry else p.entry_principal_id,
-        "detail": (
-            "External attacker from the public Internet targets exposed cloud endpoints."
-            if (entry and entry.is_external_entry)
-            else f"IAM principal '{entry.name if entry else p.entry_principal_id}' initiates access."
-        ),
-        "remediation_hint": (
-            "Enforce MFA, remove wildcard (*) IAM actions, and restrict sts:AssumeRole trust policies."
-        ),
-    })
+    entry_name = entry.name if entry else p.entry_principal_id
+    rds_name = rds.name if rds else p.rds_id
+    role_name = db_role.name if db_role else p.db_role_id
+    tbl_name = f"{tbl.schema_name}.{tbl.table_name}" if tbl else p.db_table_id
 
+    # Stage 1: Identity
+    s1_detail = (
+        f"Attacker starts from the public Internet ({entry_name}) without needing internal VPN credentials."
+        if (entry and entry.is_external_entry)
+        else f"Compromised or over-privileged identity '{entry_name}' initiates the chain"
+        + (" (MFA disabled)." if (entry and not entry.has_mfa) else ".")
+    )
+
+    # Stage 2: Compute
     if p.via_snapshot:
-        steps.append({
-            "stage": "2. Snapshot Exposure",
-            "mitre": "T1537 (Transfer Data to Cloud Account)",
-            "resource": rds.name if rds else p.rds_id,
-            "detail": "Exploits public or shareable unencrypted RDS snapshot to copy database outside VPC.",
-            "remediation_hint": "Enable RDS storage encryption and disable public/cross-account snapshot sharing.",
-        })
+        s2_res = rds_name
+        s2_detail = "Bypasses compute entirely by targeting an unencrypted/shared database snapshot."
+        s2_status = "Exposed" if p.label_exploitable == 1 else "Blocked"
+        s2_mitre = "T1537 (Snapshot Copy)"
+        s2_fix = "Enable KMS encryption and block snapshot sharing."
     elif comp:
-        vuln_note = (
-            "Exploits SSRF/app flaw + IMDSv1 to steal attached IAM role credentials."
-            if (comp.has_app_vuln and not comp.imdsv2_required)
-            else (
-                "Exploits web app flaw to read leaked DB credentials on host."
-                if comp.leaked_db_role_id
-                else f"Executes through {comp.kind.upper()} resource '{comp.name}'."
-            )
-        )
-        steps.append({
-            "stage": "2. Compute Pivot",
-            "mitre": "T1552.005 (Cloud Instance Metadata API)",
-            "resource": comp.name,
-            "detail": vuln_note,
-            "remediation_hint": (
-                "Enforce IMDSv2 (http_tokens = 'required') on EC2 and move DB secrets to Secrets Manager."
+        s2_res = f"{comp.name} ({comp.kind.upper()})"
+        if comp.has_app_vuln and not comp.imdsv2_required:
+            s2_detail = f"Attacker exploits a web/SSRF flaw on '{comp.name}' to steal IAM tokens from IMDSv1."
+        elif comp.leaked_db_role_id:
+            s2_detail = f"Attacker reads leaked database credentials stored inside '{comp.name}'."
+        elif reason == "cannot_reach_compute":
+            s2_detail = f"Compute host '{comp.name}' is isolated; attacker cannot pivot onto it."
+        else:
+            s2_detail = f"Attacker pivots through '{comp.name}' using its attached cloud role."
+        s2_status = "Blocked" if reason == "cannot_reach_compute" else "Exposed"
+        s2_mitre = "T1552.005 (Metadata/Compute)"
+        s2_fix = f"Enforce IMDSv2 on '{comp.name}' and store DB secrets in Secrets Manager."
+    else:
+        s2_res = "Direct (No Compute Hop)"
+        s2_detail = "Attacker skips compute servers and connects straight over the network toward the database."
+        s2_status = "Direct"
+        s2_mitre = "T1190 (Direct Ingress)"
+        s2_fix = "Disable public DB endpoints so traffic must originate inside private subnets."
+
+    # Stage 3: Network / SG
+    sg_label = rds_sg.name if rds_sg else (src_sg.name if src_sg else "firewall/sg")
+    if reason in ("sg_blocks_compute_to_rds", "sg_blocks_internet_port", "rds_not_publicly_accessible", "no_igw_route"):
+        s3_detail = f"Blocked at firewall '{sg_label}' ({reason.replace('_', ' ')}): port {rds.port if rds else 5432} is not reachable."
+        s3_status = "Blocked"
+    elif src_sg and rds_sg:
+        s3_detail = f"Firewall rule permits '{src_sg.name}' to reach database SG '{rds_sg.name}' on PostgreSQL port {rds.port if rds else 5432}."
+        s3_status = "Exposed"
+    else:
+        s3_detail = f"Firewall '{sg_label}' exposes PostgreSQL port {rds.port if rds else 5432} directly to public ingress."
+        s3_status = "Exposed"
+
+    # Stage 4: Database
+    if reason in ("no_db_auth_or_creds", "no_direct_iam_db_auth", "snapshot_encrypted_or_no_modify"):
+        s4_detail = f"Network reaches '{rds_name}', but authentication is rejected ({reason.replace('_', ' ')})."
+        s4_status = "Blocked"
+    else:
+        s4_detail = f"Attacker reaches managed database '{rds_name}' and authenticates via {'IAM/leaked token' if (rds and rds.iam_auth_enabled) else 'database credentials'}."
+        s4_status = "Exposed" if s3_status != "Blocked" else "Blocked"
+
+    # Stage 5: DB Role
+    role_priv = "SUPERUSER" if (db_role and (db_role.is_superuser or db_role.is_rds_superuser)) else "inherited/login role"
+    if reason == "insufficient_db_grants":
+        s5_detail = f"Role '{role_name}' logs in, but lacks SELECT/ALL privileges on the target table."
+        s5_status = "Blocked"
+    else:
+        s5_detail = f"Session assumes PostgreSQL role '{role_name}' ({role_priv}), gaining effective table privileges."
+        s5_status = "Exposed" if (s3_status != "Blocked" and s4_status != "Blocked") else "Blocked"
+
+    # Stage 6: Crown Jewel
+    sens = tbl.sensitivity.value.upper() if tbl else "SENSITIVE"
+    if p.label_exploitable == 1:
+        s6_detail = f"ATTACK SUCCEEDS: Attacker runs SELECT and exfiltrates {sens} records from '{tbl_name}'."
+        s6_status = "Exposed"
+    else:
+        s6_detail = f"PROTECTED: Attack stops before reading '{tbl_name}' ({reason.replace('_', ' ') or 'guarded'})."
+        s6_status = "Blocked"
+
+    return [
+        {
+            "stage": "1. Identity",
+            "mitre": "T1078.004",
+            "resource": entry_name,
+            "detail": s1_detail,
+            "status": "Exposed",
+            "remediation_hint": "Enforce MFA and remove wildcard (*) permissions on this principal.",
+        },
+        {
+            "stage": "2. Compute",
+            "mitre": s2_mitre,
+            "resource": s2_res,
+            "detail": s2_detail,
+            "status": s2_status,
+            "remediation_hint": s2_fix,
+        },
+        {
+            "stage": "3. Network / SG",
+            "mitre": "T1190",
+            "resource": sg_label,
+            "detail": s3_detail,
+            "status": s3_status,
+            "remediation_hint": "Block 0.0.0.0/0 on port 5432 and allow only specific application security groups.",
+        },
+        {
+            "stage": "4. Database",
+            "mitre": "T1530",
+            "resource": rds_name,
+            "detail": s4_detail,
+            "status": s4_status,
+            "remediation_hint": "Set publicly_accessible = false and enforce SSL + IAM DB authentication.",
+        },
+        {
+            "stage": "5. DB Role",
+            "mitre": "T1098",
+            "resource": role_name,
+            "detail": s5_detail,
+            "status": s5_status,
+            "remediation_hint": f"Set NOINHERIT and strip SUPERUSER from '{role_name}'.",
+        },
+        {
+            "stage": "6. Crown Jewel",
+            "mitre": "T1530 (Exfil)",
+            "resource": tbl_name,
+            "detail": s6_detail,
+            "status": s6_status,
+            "remediation_hint": f"REVOKE SELECT ON TABLE {tbl_name} FROM PUBLIC, {role_name};",
+        },
+    ]
+
+
+def _build_plain_english_conclusion(env: CloudEnvironment, p: AccessPathRecord) -> dict[str, str]:
+    """Summarize the entire path in 2–3 clear plain-English sentences for executives & examiners."""
+    prin_map = {x.id: x for x in env.principals}
+    comp_map = {x.id: x for x in env.computes}
+    rds_map = {x.id: x for x in env.rds_instances}
+    role_map = {x.id: x for x in env.db_roles}
+    tbl_map = {x.id: x for x in env.db_tables}
+
+    entry_n = prin_map[p.entry_principal_id].name if p.entry_principal_id in prin_map else p.entry_principal_id
+    comp_n = comp_map[p.compute_id].name if (p.compute_id and p.compute_id in comp_map) else None
+    rds_n = rds_map[p.rds_id].name if p.rds_id in rds_map else p.rds_id
+    role_n = role_map[p.db_role_id].name if p.db_role_id in role_map else p.db_role_id
+    tbl_obj = tbl_map.get(p.db_table_id)
+    tbl_n = f"{tbl_obj.schema_name}.{tbl_obj.table_name}" if tbl_obj else p.db_table_id
+    sens = tbl_obj.sensitivity.value.upper() if tbl_obj else "SENSITIVE"
+
+    if p.label_exploitable == 1:
+        hop = f"compromises compute host '{comp_n}', " if comp_n else "connects over the public network, "
+        return {
+            "headline": f"Critical Data Breach Possible: '{entry_n}' can extract {sens} data from '{tbl_n}'",
+            "story": (
+                f"First, an attacker enters as '{entry_n}'. Next, they {hop}"
+                f"cross the port 5432 firewall into database '{rds_n}', log in as '{role_n}', "
+                f"and read sensitive {sens} records from '{tbl_n}'."
             ),
-        })
-    elif p.via_internet:
-        steps.append({
-            "stage": "2. Network Exposure",
-            "mitre": "T1190 (Exploit Public-Facing Application)",
-            "resource": rds.name if rds else p.rds_id,
-            "detail": "Connects directly over the public Internet to port 5432 on a publicly accessible DB endpoint.",
-            "remediation_hint": "Set publicly_accessible = false and restrict Security Group port 5432 to VPC CIDR.",
-        })
-
-    steps.append({
-        "stage": "3. Database Role",
-        "mitre": "T1098 (Account Manipulation)",
-        "resource": db_role.name if db_role else p.db_role_id,
-        "detail": (
-            f"Authenticates as PostgreSQL role '{db_role.name}' "
-            f"({'SUPERUSER' if (db_role and (db_role.is_superuser or db_role.is_rds_superuser)) else 'login role'})."
-            if db_role
-            else "Attempts database role authentication."
+            "what_is_possible": f"Full unauthorized read/dump of {sens} table '{tbl_n}' + potential lateral AWS/DB escalation.",
+            "stop_it_now": "Block port 5432 ingress from 0.0.0.0/0, enforce IMDSv2 on compute, or revoke PUBLIC/excess grants.",
+        }
+    return {
+        "headline": f"Attack Blocked Before Exfiltration ({p.failure_reason.replace('_', ' ') or 'guarded'})",
+        "story": (
+            f"An attacker attempting to move from '{entry_n}' toward '{tbl_n}' on '{rds_n}' "
+            f"is stopped by existing guardrails ({p.failure_reason.replace('_', ' ') or 'least-privilege policy'})."
         ),
-        "remediation_hint": "Remove unnecessary SUPERUSER flags and restrict rds-db:connect IAM permissions.",
-    })
-
-    steps.append({
-        "stage": "4. Target Data",
-        "mitre": "T1530 (Data from Cloud Storage/DB)",
-        "resource": f"{tbl.schema_name}.{tbl.table_name}" if tbl else p.db_table_id,
-        "detail": (
-            f"Exfiltrates {tbl.sensitivity.value.upper()} table '{tbl.schema_name}.{tbl.table_name}'."
-            if p.label_exploitable == 1 and tbl
-            else f"Blocked before exfiltration ({p.failure_reason or 'insufficient access'})."
-        ),
-        "remediation_hint": (
-            f"REVOKE SELECT ON TABLE {tbl.schema_name}.{tbl.table_name} FROM PUBLIC / over-broad roles."
-            if tbl
-            else "Apply least-privilege table grants."
-        ),
-    })
-    return steps
+        "what_is_possible": "No sensitive table exfiltration is possible along this specific trajectory.",
+        "stop_it_now": "Keep current network segmentation and IAM Deny guardrails intact.",
+    }
 
 
 def _group_shap_features(feat_names: list[str], x_row: np.ndarray, sv_row: np.ndarray) -> list[dict[str, object]]:
@@ -313,6 +406,7 @@ def _score_env_paths(env: CloudEnvironment) -> tuple[list[dict], list[dict]]:
     explanations = []
     for i, p in enumerate(paths):
         steps = _build_attack_steps(env, p)
+        conclusion = _build_plain_english_conclusion(env, p)
         scored.append({
             **p.model_dump(),
             "risk_score": round(float(probs[i]), 4),
@@ -320,6 +414,7 @@ def _score_env_paths(env: CloudEnvironment) -> tuple[list[dict], list[dict]]:
             "db_role_name": role_map.get(p.db_role_id, p.db_role_id),
             "db_table_name": tbl_map.get(p.db_table_id, p.db_table_id),
             "attack_steps": steps,
+            "conclusion": conclusion,
         })
         grouped = _group_shap_features(feat_names, X[i], sv[i])
         explanations.append({
@@ -657,6 +752,13 @@ def copilot_chat(req: CopilotChatRequest) -> dict:
     return ans.model_dump()
 
 
+@app.get("/api/what-if/baseline/{env_id}")
+def what_if_baseline(env_id: str) -> dict:
+    """Return baseline What-If toggle states matching the active environment."""
+    env = _load_env(env_id)
+    return detect_baseline_toggles(env).model_dump()
+
+
 @app.post("/api/what-if/simulate")
 def what_if_simulate(req: WhatIfRequest) -> dict:
     """Simulate the effect of virtual security changes on the environment's attack paths."""
@@ -677,3 +779,21 @@ def get_executive_report(env_id: str) -> dict:
     recs_data = [r.model_dump() for r in recs]
     rep = generate_executive_report(env, scored, exp_map, recs_data)
     return rep.model_dump()
+
+
+@app.get("/api/reports/assessment/{env_id}/pdf")
+def get_executive_report_pdf(env_id: str) -> Response:
+    """Download a genuine, formatted multi-page PDF Security Audit Report for the active environment."""
+    env = _load_env(env_id)
+    scored, explanations = _score_env_paths(env)
+    exp_map = {e["path_id"]: e for e in explanations}
+    logs = generate_env_logs(env, n_days=30, seed=settings.random_seed)
+    recs = recommend_remediations(env, logs)
+    recs_data = [r.model_dump() for r in recs]
+    rep = generate_executive_report(env, scored, exp_map, recs_data)
+    pdf_bytes = build_audit_pdf_bytes(rep)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="DB-TRACE_Audit_{env_id}.pdf"'},
+    )

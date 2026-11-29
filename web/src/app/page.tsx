@@ -71,7 +71,15 @@ interface AttackStep {
   mitre?: string;
   resource: string;
   detail: string;
+  status?: string;
   remediation_hint?: string;
+}
+
+interface PathConclusion {
+  headline: string;
+  story: string;
+  what_is_possible: string;
+  stop_it_now: string;
 }
 
 interface PathItem {
@@ -90,6 +98,7 @@ interface PathItem {
   risk_score: number;
   failure_reason: string;
   attack_steps?: AttackStep[];
+  conclusion?: PathConclusion;
 }
 
 interface ShapFeat {
@@ -143,7 +152,9 @@ interface WhatIfResult {
   false_breakage_rate: number;
   status: string;
   impact_narrative: string;
+  applied_changes?: string[];
   active_exploitable_path_ids: string[];
+  highlighted_node_ids?: string[];
   graph_elements: {
     nodes: GraphNode[];
     edges: GraphEdge[];
@@ -165,11 +176,14 @@ interface CopilotMsg {
 interface ExecutiveReportData {
   generated_at: string;
   environment_id: string;
+  provider?: string;
   scenario_type: string;
   overall_posture_score: number;
   risk_level: string;
   executive_summary: string;
+  attacker_conclusion?: string;
   inventory_summary: Record<string, number>;
+  resource_inventory?: Record<string, string[]>;
   top_attack_paths: PathItem[];
   shap_evidence: ShapFeat[];
   compliance_findings: Array<{
@@ -217,6 +231,13 @@ export default function EnterpriseSecurityConsole() {
   const [simulationStep, setSimulationStep] = useState<number>(-1);
   const simTimerRef = useRef<NodeJS.Timeout | null>(null);
 
+  const [baselineToggles, setBaselineToggles] = useState<WhatIfToggles>({
+    port_5432_open: true,
+    iam_admin_access: true,
+    db_role_inheritance: true,
+    rds_public: true,
+    imdsv2_required: false,
+  });
   const [whatIfToggles, setWhatIfToggles] = useState<WhatIfToggles>({
     port_5432_open: true,
     iam_admin_access: true,
@@ -226,6 +247,7 @@ export default function EnterpriseSecurityConsole() {
   });
   const [whatIfResult, setWhatIfResult] = useState<WhatIfResult | null>(null);
   const [whatIfLoading, setWhatIfLoading] = useState<boolean>(false);
+  const whatIfReqIdRef = useRef<number>(0);
 
   const [copilotMessages, setCopilotMessages] = useState<CopilotMsg[]>([
     {
@@ -350,7 +372,21 @@ export default function EnterpriseSecurityConsole() {
     setIsSimulating(false);
     setSimulationStep(-1);
     setWhatIfResult(null);
+    setReportData(null);
     if (simTimerRef.current) clearInterval(simTimerRef.current);
+
+    setCopilotMessages([
+      {
+        role: "assistant",
+        content: `Connected to **${selectedEnv}**. I am grounded in this environment's live cloud/database inventory, PyG GNN + XGBoost risk predictions, TreeSHAP feature attributions, and 30-day log-replay results. Ask any question or select an investigation below.`,
+        suggested_followups: [
+          "Audit my connected cloud scan inventory.",
+          "Why is my database at critical risk?",
+          "Show me the most dangerous attack path.",
+          "Which IAM role has excessive privileges?",
+        ],
+      },
+    ]);
 
     Promise.all([
       fetch(`${API_BASE}/environments/${selectedEnv}/graph`).then(async (r) => {
@@ -365,8 +401,11 @@ export default function EnterpriseSecurityConsole() {
         if (!r.ok) throw new Error(`Remediation load failed (${r.status})`);
         return r.json();
       }),
+      fetch(`${API_BASE}/api/what-if/baseline/${selectedEnv}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
     ])
-      .then(([g, p, rem]) => {
+      .then(([g, p, rem, baseTog]) => {
         setNodes(g.nodes || []);
         setEdges(g.edges || []);
         const pathList: PathItem[] = p.paths || [];
@@ -374,6 +413,10 @@ export default function EnterpriseSecurityConsole() {
         setExplanations(p.explanations || {});
         setRemediations(rem.remediations || []);
         setSelectedPath(pathList.length > 0 ? pathList[0] : null);
+        if (baseTog) {
+          setBaselineToggles(baseTog);
+          setWhatIfToggles(baseTog);
+        }
       })
       .catch((err) => {
         console.error("Failed to load environment:", err);
@@ -381,6 +424,12 @@ export default function EnterpriseSecurityConsole() {
       })
       .finally(() => setLoading(false));
   }, [selectedEnv]);
+
+  useEffect(() => {
+    if (activeTab === "reports" && selectedEnv && !reportData && !reportLoading) {
+      loadExecutiveReport(selectedEnv);
+    }
+  }, [activeTab, selectedEnv]);
 
   useEffect(() => {
     if (isSimulating) {
@@ -402,6 +451,7 @@ export default function EnterpriseSecurityConsole() {
   }, [isSimulating]);
 
   const runWhatIfSimulation = (updatedToggles: WhatIfToggles) => {
+    const reqId = ++whatIfReqIdRef.current;
     setWhatIfLoading(true);
     fetch(`${API_BASE}/api/what-if/simulate`, {
       method: "POST",
@@ -415,9 +465,17 @@ export default function EnterpriseSecurityConsole() {
         }
         return r.json();
       })
-      .then((data: WhatIfResult) => setWhatIfResult(data))
+      .then((data: WhatIfResult) => {
+        if (reqId === whatIfReqIdRef.current) {
+          setWhatIfResult(data);
+        }
+      })
       .catch((err) => showToast("Simulation error: " + (err.message || err)))
-      .finally(() => setWhatIfLoading(false));
+      .finally(() => {
+        if (reqId === whatIfReqIdRef.current) {
+          setWhatIfLoading(false);
+        }
+      });
   };
 
   const sendCopilotMessage = (userQuery: string) => {
@@ -458,12 +516,17 @@ export default function EnterpriseSecurityConsole() {
       .finally(() => setCopilotLoading(false));
   };
 
-  const loadExecutiveReport = () => {
+  const loadExecutiveReport = (targetEnvId?: string) => {
+    const eid = targetEnvId || selectedEnv;
+    if (!eid) return;
     setReportLoading(true);
-    fetch(`${API_BASE}/api/reports/assessment/${selectedEnv}`)
-      .then((r) => r.json())
+    fetch(`${API_BASE}/api/reports/assessment/${eid}`)
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((data: ExecutiveReportData) => setReportData(data))
-      .catch((err) => showToast("Report generation failed: " + err))
+      .catch((err) => showToast("Report generation failed: " + (err.message || err)))
       .finally(() => setReportLoading(false));
   };
 
@@ -1266,9 +1329,135 @@ export default function EnterpriseSecurityConsole() {
                         isExploitable={selectedPath ? selectedPath.label_exploitable === 1 : exploitableCount > 0}
                         isSimulating={isSimulating || simulationStep >= 0}
                         simulationStep={simulationStep}
-                        heightClass="h-[540px]"
+                        heightClass="h-[520px]"
                       />
                     </div>
+
+                    {/* Plain-English Attacker Conclusion + Point-by-Point Kill-Chain Breakdown Table */}
+                    {selectedPath && (
+                      <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+                        <div
+                          className={`enterprise-card rounded-2xl p-5 space-y-3 border-l-4 ${
+                            selectedPath.label_exploitable === 1 ? "border-l-red-600 bg-red-50/25" : "border-l-emerald-600 bg-emerald-50/25"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                              Plain-English Conclusion
+                            </span>
+                            <span
+                              className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                                selectedPath.label_exploitable === 1
+                                  ? "bg-red-100 text-red-700"
+                                  : "bg-emerald-100 text-emerald-700"
+                              }`}
+                            >
+                              {selectedPath.label_exploitable === 1 ? "At Risk" : "Blocked"}
+                            </span>
+                          </div>
+                          <h3 className="text-sm font-extrabold text-slate-900 leading-snug">
+                            {selectedPath.conclusion?.headline ||
+                              `${selectedPath.entry_name || selectedPath.entry_principal_id} → ${selectedPath.db_table_name || selectedPath.db_table_id}`}
+                          </h3>
+                          <p className="text-xs text-slate-700 leading-relaxed">
+                            {selectedPath.conclusion?.story}
+                          </p>
+                          <div className="rounded-xl bg-white/90 border border-slate-200/80 p-3 text-xs space-y-1.5">
+                            <div>
+                              <span className="font-bold text-slate-800">What is possible: </span>
+                              <span className="text-slate-600">{selectedPath.conclusion?.what_is_possible}</span>
+                            </div>
+                            <div>
+                              <span className="font-bold text-indigo-700">How to stop it: </span>
+                              <span className="text-slate-600">{selectedPath.conclusion?.stop_it_now}</span>
+                            </div>
+                          </div>
+                          {simulationStep >= 0 && selectedPath.attack_steps && (
+                            <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs">
+                              <div className="font-bold text-amber-900">
+                                Live Step {simulationStep + 1}/6:{" "}
+                                {selectedPath.attack_steps[Math.min(selectedPath.attack_steps.length - 1, simulationStep)]?.stage}
+                              </div>
+                              <p className="mt-1 text-amber-950/90">
+                                {selectedPath.attack_steps[Math.min(selectedPath.attack_steps.length - 1, simulationStep)]?.detail}
+                              </p>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="xl:col-span-2 enterprise-card rounded-2xl p-5 space-y-3">
+                          <div className="flex items-center justify-between">
+                            <div>
+                              <h3 className="text-sm font-bold text-slate-900">
+                                Point-by-Point Attack Chain Breakdown ({selectedPath.path_id})
+                              </h3>
+                              <p className="text-xs text-slate-500">
+                                Exact step-by-step explanation matching each column in the graph above
+                              </p>
+                            </div>
+                            <span className="font-mono text-[11px] font-bold text-slate-500">
+                              6-Stage Kill Chain
+                            </span>
+                          </div>
+
+                          <div className="overflow-x-auto rounded-xl border border-slate-200/80">
+                            <table className="w-full text-left text-xs">
+                              <thead className="bg-slate-50 text-[10px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                                <tr>
+                                  <th className="py-2.5 px-3">Stage</th>
+                                  <th className="py-2.5 px-3">Resource</th>
+                                  <th className="py-2.5 px-3">What Happens (Simple English)</th>
+                                  <th className="py-2.5 px-3">Status</th>
+                                  <th className="py-2.5 px-3">How to Fix</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-100">
+                                {(selectedPath.attack_steps || []).map((st, idx) => {
+                                  const isSimCurrent = simulationStep === idx;
+                                  const isSimPast = simulationStep > idx;
+                                  const stBlocked = st.status === "Blocked";
+                                  return (
+                                    <tr
+                                      key={st.stage}
+                                      className={`transition-colors ${
+                                        isSimCurrent
+                                          ? "bg-amber-50/90 font-semibold"
+                                          : isSimPast
+                                          ? "bg-red-50/35"
+                                          : "hover:bg-slate-50/70"
+                                      }`}
+                                    >
+                                      <td className="py-2.5 px-3 whitespace-nowrap">
+                                        <div className="font-bold text-slate-900">{st.stage}</div>
+                                        <div className="font-mono text-[10px] text-slate-400">{st.mitre}</div>
+                                      </td>
+                                      <td className="py-2.5 px-3 font-mono text-[11px] text-slate-800">{st.resource}</td>
+                                      <td className="py-2.5 px-3 text-slate-700 leading-relaxed">{st.detail}</td>
+                                      <td className="py-2.5 px-3 whitespace-nowrap">
+                                        <span
+                                          className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                            stBlocked
+                                              ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
+                                              : isSimCurrent
+                                              ? "bg-amber-100 text-amber-800 ring-1 ring-amber-300"
+                                              : st.status === "Direct"
+                                              ? "bg-slate-100 text-slate-600"
+                                              : "bg-red-50 text-red-700 ring-1 ring-red-200"
+                                          }`}
+                                        >
+                                          {isSimCurrent ? "Active Step" : st.status || "Exposed"}
+                                        </span>
+                                      </td>
+                                      <td className="py-2.5 px-3 text-[11px] text-slate-600">{st.remediation_hint}</td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Filterable Candidate Paths Table */}
                     <div className="enterprise-card rounded-2xl p-6 space-y-4">
@@ -1386,19 +1575,12 @@ export default function EnterpriseSecurityConsole() {
                           <button
                             type="button"
                             onClick={() => {
-                              const def: WhatIfToggles = {
-                                port_5432_open: true,
-                                iam_admin_access: true,
-                                db_role_inheritance: true,
-                                rds_public: true,
-                                imdsv2_required: false,
-                              };
-                              setWhatIfToggles(def);
-                              runWhatIfSimulation(def);
+                              setWhatIfToggles(baselineToggles);
+                              runWhatIfSimulation(baselineToggles);
                             }}
                             className="rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50"
                           >
-                            Reset Controls
+                            Reset to Baseline
                           </button>
                         </div>
 
@@ -1534,9 +1716,18 @@ export default function EnterpriseSecurityConsole() {
                             </span>
                           </div>
                           {whatIfResult && (
-                            <p className="rounded-xl bg-slate-50 p-3 text-[11px] text-slate-600 border border-slate-200/70 leading-relaxed mt-2">
-                              {whatIfResult.impact_narrative}
-                            </p>
+                            <div className="space-y-2 mt-2">
+                              <p className="rounded-xl bg-slate-50 p-3 text-[11px] text-slate-600 border border-slate-200/70 leading-relaxed">
+                                {whatIfResult.impact_narrative}
+                              </p>
+                              {whatIfResult.applied_changes && whatIfResult.applied_changes.length > 0 && (
+                                <ul className="list-disc pl-4 text-[10.5px] text-emerald-800 space-y-0.5">
+                                  {whatIfResult.applied_changes.map((chg, idx) => (
+                                    <li key={idx}>{chg}</li>
+                                  ))}
+                                </ul>
+                              )}
+                            </div>
                           )}
                         </div>
                       </div>
@@ -1562,7 +1753,7 @@ export default function EnterpriseSecurityConsole() {
                         <AttackGraph
                           nodes={whatIfResult.graph_elements.nodes}
                           edges={whatIfResult.graph_elements.edges}
-                          highlightedNodeIds={whatIfResult.active_exploitable_path_ids}
+                          highlightedNodeIds={whatIfResult.highlighted_node_ids || []}
                           selectedNodeId={null}
                           onSelectNode={(n) => setSelectedNode(n)}
                           isExploitable={whatIfResult.paths_after > 0}
@@ -1644,6 +1835,21 @@ export default function EnterpriseSecurityConsole() {
                                 </div>
                               )}
 
+                              {m.suggested_followups && m.suggested_followups.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                  {m.suggested_followups.map((fq, fidx) => (
+                                    <button
+                                      key={fidx}
+                                      type="button"
+                                      onClick={() => sendCopilotMessage(fq)}
+                                      className="rounded-full border border-indigo-200 bg-white px-2.5 py-1 text-[10.5px] font-semibold text-indigo-700 hover:bg-indigo-50 transition-colors"
+                                    >
+                                      {fq}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+
                               {m.action_button && (
                                 <button
                                   type="button"
@@ -1698,11 +1904,13 @@ export default function EnterpriseSecurityConsole() {
                         </h3>
                         <div className="space-y-2">
                           {[
+                            "Audit my connected cloud scan inventory.",
                             "Why is my database at critical risk?",
                             "Show me the most dangerous attack path.",
                             "Which IAM role has excessive privileges?",
-                            "How can I fix this vulnerability?",
+                            "Which security groups or ports are open?",
                             "What will happen if I revoke database permissions?",
+                            "How can I fix this vulnerability?",
                             "Compare my security before and after remediation.",
                           ].map((q, i) => (
                             <button
@@ -2322,33 +2530,35 @@ export default function EnterpriseSecurityConsole() {
                   <div className="space-y-5">
                     <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-slate-900 p-5 text-white shadow-sm">
                       <div>
-                        <div className="text-sm font-bold">Executive Cybersecurity Audit Report</div>
+                        <div className="text-sm font-bold">
+                          Executive Cybersecurity Audit Report — {selectedEnv}
+                        </div>
                         <div className="text-xs text-slate-400">
-                          CIS AWS Foundations Benchmark v1.4 • NIST SP 800-53 • ISO 27001
+                          CIS Benchmark • NIST SP 800-53 • ISO 27001 • Real Binary PDF Download
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={loadExecutiveReport}
+                          onClick={() => loadExecutiveReport(selectedEnv)}
                           className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-bold text-slate-300 hover:bg-slate-800"
                         >
                           Refresh Data
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => window.print()}
-                          className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-500"
+                        <a
+                          href={`${API_BASE}/api/reports/assessment/${selectedEnv}/pdf`}
+                          download={`DB-TRACE_Audit_${selectedEnv}.pdf`}
+                          className="flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white hover:bg-indigo-500 transition-colors"
                         >
                           <Download className="h-3.5 w-3.5" />
-                          <span>Print / Export PDF</span>
-                        </button>
+                          <span>Download PDF Report</span>
+                        </a>
                       </div>
                     </div>
 
                     {reportLoading ? (
                       <div className="enterprise-card rounded-2xl p-12 text-center text-xs text-slate-500">
-                        Compiling executive security assessment...
+                        Compiling live audit report for {selectedEnv}...
                       </div>
                     ) : reportData ? (
                       <div className="enterprise-card rounded-2xl p-8 space-y-8">
@@ -2358,30 +2568,65 @@ export default function EnterpriseSecurityConsole() {
                               CLOUD DATABASE SECURITY AUDIT
                             </div>
                             <div className="text-xs text-slate-500 mt-1">
-                              Generated by DB-TRACE Enterprise AI Security Operations Platform
+                              Provider: <strong>{reportData.provider || "CLOUD"}</strong> • Scenario:{" "}
+                              <strong>{reportData.scenario_type}</strong> • Posture Score:{" "}
+                              <strong>{Math.round(reportData.overall_posture_score)}/100</strong>
                             </div>
                           </div>
                           <div className="text-right text-xs">
                             <div className="font-bold text-slate-800">{reportData.generated_at}</div>
                             <div className="font-mono text-slate-500">{reportData.environment_id}</div>
-                            <span className="mt-1 inline-block rounded-full bg-red-50 px-2.5 py-0.5 text-[10px] font-bold text-red-700 ring-1 ring-red-200">
+                            <span
+                              className={`mt-1 inline-block rounded-full px-2.5 py-0.5 text-[10px] font-bold ring-1 ${
+                                reportData.risk_level === "LOW"
+                                  ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                                  : "bg-red-50 text-red-700 ring-red-200"
+                              }`}
+                            >
                               {reportData.risk_level} RISK
                             </span>
                           </div>
                         </div>
 
-                        <div className="space-y-2">
+                        <div className="space-y-3">
                           <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                            1. Executive Summary
+                            1. Executive Summary &amp; Attacker Conclusion
                           </h3>
                           <p className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-4 text-xs leading-relaxed text-slate-700">
                             {reportData.executive_summary}
                           </p>
+                          {reportData.attacker_conclusion && (
+                            <p className="rounded-xl border border-red-200/80 bg-red-50/60 p-4 text-xs leading-relaxed text-slate-800">
+                              <strong>Attacker Narrative: </strong>
+                              {reportData.attacker_conclusion}
+                            </p>
+                          )}
                         </div>
+
+                        {reportData.resource_inventory && (
+                          <div className="space-y-2">
+                            <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                              2. Discovered Environment Assets
+                            </h3>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                              {Object.entries(reportData.resource_inventory).map(([k, list]) => (
+                                <div key={k} className="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5">
+                                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                    <span>{k.replace(/_/g, " ")}</span>
+                                    <span className="text-slate-700">{list.length}</span>
+                                  </div>
+                                  <div className="mt-1.5 font-mono text-[11px] text-slate-700 break-words">
+                                    {list.length > 0 ? list.slice(0, 5).join(", ") : "None discovered"}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
 
                         <div className="space-y-2">
                           <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                            2. Compliance Control Mapping
+                            3. Compliance Control Mapping
                           </h3>
                           <div className="overflow-x-auto rounded-xl border border-slate-200/80">
                             <table className="w-full text-left text-xs">
@@ -2401,7 +2646,13 @@ export default function EnterpriseSecurityConsole() {
                                     <td className="py-2.5 px-4 font-mono text-slate-700">{c.control_id}</td>
                                     <td className="py-2.5 px-4 text-slate-700">{c.control_name}</td>
                                     <td className="py-2.5 px-4">
-                                      <span className="rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-bold text-red-700 ring-1 ring-red-200">
+                                      <span
+                                        className={`rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ${
+                                          c.status === "PASS"
+                                            ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
+                                            : "bg-red-50 text-red-700 ring-red-200"
+                                        }`}
+                                      >
                                         {c.status}
                                       </span>
                                     </td>
@@ -2415,7 +2666,7 @@ export default function EnterpriseSecurityConsole() {
 
                         <div className="space-y-2">
                           <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                            3. AI / Machine Learning Validation Evidence
+                            4. AI / Machine Learning Validation Evidence
                           </h3>
                           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                             {Object.entries(reportData.academic_metrics).map(([k, v]) => (
